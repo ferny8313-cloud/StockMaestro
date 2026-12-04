@@ -49286,6 +49286,24 @@ async function deleteProduct(productId) {
 		handleFirestoreError(error, OperationType.DELETE, `products/${productId}`);
 	}
 }
+function toFirebaseAuthPassword(rawPassword) {
+	return rawPassword.length >= 6 ? rawPassword : `${rawPassword}#HS26!`;
+}
+function getAuthErrorCode(err) {
+	return typeof err === "object" && err !== null && "code" in err ? String(err.code) : "";
+}
+async function provisionWorkerAuthUid(authEmail, rawPassword) {
+	const secAuth = getSecondaryAuth();
+	const authPassword = toFirebaseAuthPassword(rawPassword);
+	try {
+		return (await createUserWithEmailAndPassword(secAuth, authEmail, authPassword)).user.uid;
+	} catch (err) {
+		if (getAuthErrorCode(err) === "auth/email-already-in-use") return (await signInWithEmailAndPassword(secAuth, authEmail, authPassword)).user.uid;
+		throw err;
+	} finally {
+		await signOut(secAuth).catch(() => void 0);
+	}
+}
 async function createWorkerAccount(input, existingWorkers) {
 	const uid = auth.currentUser?.uid;
 	if (!uid) throw new Error("Debes iniciar sesión como administrador.");
@@ -49303,17 +49321,17 @@ async function createWorkerAccount(input, existingWorkers) {
 	const authEmail = `staff_${workerId.toLowerCase()}@hotelstock.local`;
 	let authUid = "";
 	let emailAuthProvisioned = false;
+	let providerDisabled = false;
 	let warning;
-	if (password.length >= 6) try {
-		const secAuth = getSecondaryAuth();
-		authUid = (await createUserWithEmailAndPassword(secAuth, authEmail, password)).user.uid;
+	try {
+		authUid = await provisionWorkerAuthUid(authEmail, password);
 		emailAuthProvisioned = true;
-		await signOut(secAuth);
 	} catch (err) {
-		if ((typeof err === "object" && err !== null && "code" in err ? String(err.code) : "") === "auth/operation-not-allowed") warning = "El trabajador se creó correctamente para el Terminal del Hotel. Para que también pueda entrar desde su propio móvil, activa \"Correo electrónico / contraseña\" en Firebase Console.";
-		else warning = "Trabajador guardado para el Terminal del Hotel. No se pudo sincronizar el acceso remoto desde móvil.";
+		if (getAuthErrorCode(err) === "auth/operation-not-allowed") {
+			providerDisabled = true;
+			warning = "El trabajador se guardó, pero Firebase tiene desactivado el acceso por contraseña. Activa el interruptor \"Correo electrónico / contraseña\" una sola vez en Firebase Console (los trabajadores seguirán entrando solo con usuario y contraseña, sin correo) y pulsa \"Sincronizar acceso móvil\".";
+		} else warning = "El trabajador se guardó, pero no se pudo activar su acceso remoto para móviles. Pulsa \"Sincronizar acceso móvil\" para reintentarlo.";
 	}
-	else warning = "Trabajador guardado para el Terminal del Hotel. Si quieres que también acceda desde su propio móvil, usa una contraseña de al menos 6 caracteres.";
 	try {
 		const batch = writeBatch(db);
 		batch.set(doc(db, "workers", workerId), {
@@ -49349,6 +49367,7 @@ async function createWorkerAccount(input, existingWorkers) {
 		return {
 			workerId,
 			emailAuthProvisioned,
+			providerDisabled,
 			warning
 		};
 	} catch (error) {
@@ -49368,22 +49387,30 @@ async function updateWorkerAccount(worker, input, existingWorkers) {
 	if (existingWorkers.some((w) => w.id !== worker.id && w.usernameLower === usernameLower)) throw new Error(`Ya existe otro trabajador con el usuario "${username}".`);
 	let authUid = worker.authUid;
 	const authEmail = worker.authEmail || `staff_${worker.id.toLowerCase()}@hotelstock.local`;
+	let providerDisabled = false;
 	let warning;
 	if (authUid && password !== worker.password) {
-		if (password.length >= 6) try {
-			const secAuth = getSecondaryAuth();
-			await updatePassword((await signInWithEmailAndPassword(secAuth, authEmail, worker.password)).user, password);
-			await signOut(secAuth);
-		} catch {
-			warning = "Se actualizó la contraseña en el panel y Terminal del Hotel, pero no se pudo sincronizar la contraseña remota.";
-		}
-		else warning = "Contraseña actualizada para el Terminal del Hotel (para acceso remoto desde móvil Firebase exige 6+ caracteres).";
-	} else if (!authUid && password.length >= 6) try {
 		const secAuth = getSecondaryAuth();
-		authUid = (await createUserWithEmailAndPassword(secAuth, authEmail, password)).user.uid;
-		await signOut(secAuth);
-	} catch {}
+		try {
+			await updatePassword((await signInWithEmailAndPassword(secAuth, authEmail, toFirebaseAuthPassword(worker.password))).user, toFirebaseAuthPassword(password));
+		} catch (err) {
+			if (getAuthErrorCode(err) === "auth/operation-not-allowed") {
+				providerDisabled = true;
+				warning = "Se guardó el cambio, pero el acceso móvil está desactivado en Firebase Console (\"Correo electrónico / contraseña\").";
+			} else warning = "Se guardó el trabajador, pero no se pudo actualizar su contraseña para móviles.";
+		} finally {
+			await signOut(secAuth).catch(() => void 0);
+		}
+	} else if (!authUid) try {
+		authUid = await provisionWorkerAuthUid(authEmail, password);
+	} catch (err) {
+		if (getAuthErrorCode(err) === "auth/operation-not-allowed") {
+			providerDisabled = true;
+			warning = "Cambios guardados, pero para que pueda entrar desde su móvil debes activar primero \"Correo electrónico / contraseña\" en Firebase Console y pulsar \"Sincronizar acceso móvil\".";
+		} else warning = "Cambios guardados, pero no se pudo activar su acceso desde móviles en este momento.";
+	}
 	try {
+		const [lookupSnap, staffSnap] = await Promise.all([getDoc(doc(db, "workerLookup", usernameLower)), authUid ? getDoc(doc(db, "staffProfiles", authUid)) : Promise.resolve(null)]);
 		const batch = writeBatch(db);
 		batch.update(doc(db, "workers", worker.id), {
 			username,
@@ -49405,27 +49432,113 @@ async function updateWorkerAccount(worker, input, existingWorkers) {
 				createdAt: serverTimestamp(),
 				updatedAt: serverTimestamp()
 			});
-		} else batch.set(doc(db, "workerLookup", usernameLower), {
+		} else if (lookupSnap.exists()) batch.update(doc(db, "workerLookup", usernameLower), {
+			authEmail,
+			active: input.active,
+			updatedAt: serverTimestamp()
+		});
+		else batch.set(doc(db, "workerLookup", usernameLower), {
 			workerId: worker.id,
 			authEmail,
 			active: input.active,
-			createdAt: worker.createdAt ?? serverTimestamp(),
+			createdAt: serverTimestamp(),
 			updatedAt: serverTimestamp()
-		}, { merge: true });
-		if (authUid) batch.set(doc(db, "staffProfiles", authUid), {
-			workerId: worker.id,
-			username,
-			displayName,
-			department,
-			active: input.active,
-			createdAt: worker.createdAt ?? serverTimestamp(),
-			updatedAt: serverTimestamp()
-		}, { merge: true });
+		});
+		if (authUid) {
+			if (staffSnap?.exists()) batch.update(doc(db, "staffProfiles", authUid), {
+				username,
+				displayName,
+				department,
+				active: input.active,
+				updatedAt: serverTimestamp()
+			});
+			else batch.set(doc(db, "staffProfiles", authUid), {
+				workerId: worker.id,
+				username,
+				displayName,
+				department,
+				active: input.active,
+				createdAt: serverTimestamp(),
+				updatedAt: serverTimestamp()
+			});
+		}
 		await batch.commit();
-		return { warning };
+		return {
+			providerDisabled,
+			warning
+		};
 	} catch (error) {
 		handleFirestoreError(error, OperationType.UPDATE, `workers/${worker.id}`);
 	}
+}
+async function syncWorkersMobileAccess(workers) {
+	const unsynced = workers.filter((w) => !w.authUid);
+	if (unsynced.length === 0) return {
+		syncedCount: 0,
+		remainingCount: 0,
+		providerDisabled: false
+	};
+	let syncedCount = 0;
+	let providerDisabled = false;
+	for (const w of unsynced) {
+		const authEmail = w.authEmail || `staff_${w.id.toLowerCase()}@hotelstock.local`;
+		let authUid = "";
+		try {
+			authUid = await provisionWorkerAuthUid(authEmail, w.password);
+		} catch (err) {
+			if (getAuthErrorCode(err) === "auth/operation-not-allowed") {
+				providerDisabled = true;
+				break;
+			}
+			continue;
+		}
+		try {
+			const [lookupSnap, staffSnap] = await Promise.all([getDoc(doc(db, "workerLookup", w.usernameLower)), getDoc(doc(db, "staffProfiles", authUid))]);
+			const batch = writeBatch(db);
+			batch.update(doc(db, "workers", w.id), {
+				authUid,
+				authEmail,
+				updatedAt: serverTimestamp()
+			});
+			if (!lookupSnap.exists()) batch.set(doc(db, "workerLookup", w.usernameLower), {
+				workerId: w.id,
+				authEmail,
+				active: w.active,
+				createdAt: serverTimestamp(),
+				updatedAt: serverTimestamp()
+			});
+			else if (lookupSnap.data()?.authEmail !== authEmail) batch.update(doc(db, "workerLookup", w.usernameLower), {
+				authEmail,
+				active: w.active,
+				updatedAt: serverTimestamp()
+			});
+			if (staffSnap.exists()) batch.update(doc(db, "staffProfiles", authUid), {
+				username: w.username,
+				displayName: w.displayName,
+				department: w.department,
+				active: w.active,
+				updatedAt: serverTimestamp()
+			});
+			else batch.set(doc(db, "staffProfiles", authUid), {
+				workerId: w.id,
+				username: w.username,
+				displayName: w.displayName,
+				department: w.department,
+				active: w.active,
+				createdAt: serverTimestamp(),
+				updatedAt: serverTimestamp()
+			});
+			await batch.commit();
+			syncedCount += 1;
+		} catch (error) {
+			handleFirestoreError(error, OperationType.UPDATE, `workers/${w.id}`);
+		}
+	}
+	return {
+		syncedCount,
+		remainingCount: unsynced.length - syncedCount,
+		providerDisabled
+	};
 }
 async function deleteWorkerAccount(worker) {
 	try {
@@ -49445,10 +49558,21 @@ async function signInWorkerMultiDevice(usernameInput, password) {
 	if (!lookupSnap.exists()) throw new Error("Usuario no encontrado. Pide al administrador que revise tu cuenta.");
 	const lookup = lookupSnap.data();
 	if (!lookup.active) throw new Error("Esta cuenta está desactivada. Contacta con el administrador.");
-	const profileSnap = await getDoc(doc(db, "staffProfiles", (await signInWithEmailAndPassword(auth, lookup.authEmail, password)).user.uid));
+	let cred;
+	try {
+		cred = await signInWithEmailAndPassword(auth, lookup.authEmail, toFirebaseAuthPassword(password));
+	} catch (err) {
+		const code = getAuthErrorCode(err);
+		if (code === "auth/operation-not-allowed") throw new Error("El acceso desde móvil aún no está activado en Firebase. El administrador debe activar \"Correo electrónico / contraseña\" en Firebase Authentication.");
+		if (code === "auth/invalid-credential" || code === "auth/wrong-password" || code === "auth/user-not-found") throw new Error("Usuario o contraseña incorrectos. Si la olvidaste, pídesela al administrador.");
+		if (code === "auth/too-many-requests") throw new Error("Demasiados intentos seguidos. Espera un minuto e inténtalo de nuevo.");
+		if (code === "auth/network-request-failed") throw new Error("Sin conexión a internet. Comprueba tu red e inténtalo de nuevo.");
+		throw new Error("No se pudo iniciar sesión. Revisa tu usuario y contraseña.");
+	}
+	const profileSnap = await getDoc(doc(db, "staffProfiles", cred.user.uid));
 	if (!profileSnap.exists()) {
 		await signOut(auth);
-		throw new Error("Perfil de trabajador no encontrado.");
+		throw new Error("Tu acceso móvil aún está pendiente de sincronizar. Avisa al administrador.");
 	}
 	const profileData = profileSnap.data();
 	if (!profileData.active) {
@@ -50734,7 +50858,7 @@ var import_jsx_runtime = (/* @__PURE__ */ __commonJSMin(((exports, module) => {
 	module.exports = require_react_jsx_runtime_production();
 })))();
 function LoginScreen({ onAdminGoogleSignIn, onWorkerSignIn, authError }) {
-	const [mode, setMode] = (0, import_react.useState)("admin");
+	const [mode, setMode] = (0, import_react.useState)(() => typeof window !== "undefined" && window.innerWidth < 768 ? "worker" : "admin");
 	const [username, setUsername] = (0, import_react.useState)("");
 	const [password, setPassword] = (0, import_react.useState)("");
 	const [loading, setLoading] = (0, import_react.useState)(false);
@@ -50868,7 +50992,7 @@ function LoginScreen({ onAdminGoogleSignIn, onWorkerSignIn, authError }) {
 					children: [
 						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
 							className: "text-sm text-slate-600",
-							children: "Entra con el usuario y la contraseña que te ha facilitado el administrador del hotel."
+							children: "Entra solo con el usuario y la contraseña que te ha facilitado el administrador (no necesitas correo electrónico)."
 						}),
 						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("label", {
 							className: "block text-xs font-medium text-slate-700 mb-1.5",
@@ -52706,8 +52830,10 @@ function WorkersView({ workers, onOpenTerminalMode }) {
 	const [department, setDepartment] = (0, import_react.useState)("Mantenimiento");
 	const [active, setActive] = (0, import_react.useState)(true);
 	const [saving, setSaving] = (0, import_react.useState)(false);
+	const [syncing, setSyncing] = (0, import_react.useState)(false);
 	const [error, setError] = (0, import_react.useState)(null);
 	const [infoNotice, setInfoNotice] = (0, import_react.useState)(null);
+	const [successNotice, setSuccessNotice] = (0, import_react.useState)(null);
 	const [deleteTarget, setDeleteTarget] = (0, import_react.useState)(null);
 	const toggleShowPassword = (id) => {
 		setVisiblePasswords((prev) => ({
@@ -52747,6 +52873,7 @@ function WorkersView({ workers, onOpenTerminalMode }) {
 		e.preventDefault();
 		setError(null);
 		setInfoNotice(null);
+		setSuccessNotice(null);
 		setSaving(true);
 		try {
 			if (editing) {
@@ -52758,6 +52885,7 @@ function WorkersView({ workers, onOpenTerminalMode }) {
 					active
 				}, workers);
 				if (res.warning) setInfoNotice(res.warning);
+				else setSuccessNotice("Cuenta actualizada y lista para entrar desde cualquier móvil.");
 			} else {
 				const res = await createWorkerAccount({
 					username,
@@ -52767,12 +52895,29 @@ function WorkersView({ workers, onOpenTerminalMode }) {
 					active
 				}, workers);
 				if (res.warning) setInfoNotice(res.warning);
+				else setSuccessNotice("Trabajador creado y listo para acceder desde su móvil sin correo.");
 			}
 			setModalOpen(false);
 		} catch (err) {
 			setError(err instanceof Error ? err.message : "No se pudo guardar el trabajador.");
 		} finally {
 			setSaving(false);
+		}
+	};
+	const handleSyncMobileAccess = async () => {
+		setInfoNotice(null);
+		setSuccessNotice(null);
+		setSyncing(true);
+		try {
+			const res = await syncWorkersMobileAccess(workers);
+			if (res.providerDisabled) setInfoNotice("Firebase sigue teniendo el interruptor desactivado. Abre Firebase Console con el botón de la derecha, activa \"Correo electrónico / contraseña\", guarda y vuelve a pulsar \"Sincronizar acceso móvil\".");
+			else if (res.syncedCount > 0 && res.remainingCount === 0) setSuccessNotice(`¡Listo! Se activó el acceso móvil para ${res.syncedCount} ${res.syncedCount === 1 ? "trabajador" : "trabajadores"}. Ya pueden entrar con su usuario y contraseña sin correo.`);
+			else if (res.syncedCount > 0) setInfoNotice(`Se activaron ${res.syncedCount} cuentas, pero quedaron ${res.remainingCount} pendientes. Intenta sincronizar de nuevo.`);
+			else setSuccessNotice("Todos los trabajadores ya tienen el acceso móvil activo.");
+		} catch (err) {
+			setInfoNotice(err instanceof Error ? err.message : "No se pudo sincronizar el acceso móvil.");
+		} finally {
+			setSyncing(false);
 		}
 	};
 	const handleConfirmDelete = async () => {
@@ -52787,7 +52932,7 @@ function WorkersView({ workers, onOpenTerminalMode }) {
 			setSaving(false);
 		}
 	};
-	const anyNeedsEmailAuthSync = workers.some((w) => !w.authUid);
+	const unsyncedCount = workers.filter((w) => !w.authUid).length;
 	return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 		className: "space-y-6",
 		children: [
@@ -52798,7 +52943,7 @@ function WorkersView({ workers, onOpenTerminalMode }) {
 					children: "Trabajadores y Contraseñas"
 				}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
 					className: "text-sm text-slate-500",
-					children: "Crea cuentas para tu equipo, consulta sus contraseñas en cualquier momento si las olvidan o cámbialas al instante."
+					children: "Crea cuentas con usuario y contraseña (sin correo electrónico) para que entren desde sus móviles o consulta sus claves si las olvidan."
 				})] }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 					className: "flex flex-wrap items-center gap-3 shrink-0",
 					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
@@ -52814,6 +52959,18 @@ function WorkersView({ workers, onOpenTerminalMode }) {
 					})]
 				})]
 			}),
+			successNotice && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+				className: "flex items-start justify-between gap-3 p-4 rounded-xl bg-emerald-50 border border-emerald-200 text-sm text-emerald-900",
+				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "flex items-start gap-2.5",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Check, { className: "w-5 h-5 shrink-0 mt-0.5 text-emerald-700" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { children: successNotice })]
+				}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+					type: "button",
+					onClick: () => setSuccessNotice(null),
+					className: "p-1 text-emerald-700 hover:text-emerald-900",
+					children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(X, { className: "w-4 h-4" })
+				})]
+			}),
 			infoNotice && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 				className: "flex items-start justify-between gap-3 p-4 rounded-xl bg-amber-50 border border-amber-200 text-sm text-amber-900",
 				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
@@ -52826,36 +52983,52 @@ function WorkersView({ workers, onOpenTerminalMode }) {
 					children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(X, { className: "w-4 h-4" })
 				})]
 			}),
-			/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-				className: "bg-blue-50/70 border border-blue-200 rounded-xl p-5 flex flex-col md:flex-row md:items-center justify-between gap-4",
+			unsyncedCount > 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+				className: "bg-amber-50/90 border border-amber-300 rounded-xl p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4",
 				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 					className: "flex items-start gap-3",
-					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Smartphone, { className: "w-5 h-5 text-blue-700 shrink-0 mt-0.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-						className: "text-sm",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Smartphone, { className: "w-5 h-5 text-amber-800 shrink-0 mt-0.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "text-sm space-y-1",
 						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
 							className: "font-semibold text-slate-900",
-							children: "Acceso de trabajadores desde sus propios móviles"
+							children: "Activa el acceso móvil en Firebase (solo se hace 1 vez)"
 						}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
-							className: "text-slate-600 mt-0.5",
+							className: "text-slate-700",
 							children: [
-								"Para que entren con su usuario y contraseña desde cualquier teléfono, asegúrate de tener activado el proveedor ",
+								"Tus trabajadores ",
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: "no necesitarán correo electrónico" }),
+								": seguirán entrando solo con su usuario y contraseña. Para que Firebase acepte contraseñas desde sus móviles, abre tu proyecto con el botón de al lado, activa ",
 								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: "Correo electrónico / contraseña" }),
-								" en Firebase Console (Authentication → Sign-in method) y usar contraseñas de al menos 6 caracteres.",
-								anyNeedsEmailAuthSync && workers.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-									className: "block mt-1 text-amber-800 font-medium",
-									children: "Nota: Si activas el proveedor después de crear un trabajador, edita y guarda ese trabajador para sincronizar su acceso móvil."
-								})
+								" y luego pulsa ",
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: "Sincronizar acceso móvil" }),
+								"."
 							]
 						})]
 					})]
-				}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("a", {
-					href: "https://console.firebase.google.com/project/tough-voyage-tflln/authentication/providers",
-					target: "_blank",
-					rel: "noopener noreferrer",
-					className: "inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-white border border-blue-300 text-blue-800 text-xs font-semibold hover:bg-blue-50 transition-colors whitespace-nowrap shrink-0 self-start md:self-center",
-					children: ["Abrir Firebase Console", /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ExternalLink, { className: "w-3.5 h-3.5" })]
+				}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "flex flex-wrap items-center gap-2.5 shrink-0",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("a", {
+						href: "https://console.firebase.google.com/project/tough-voyage-tflln/authentication/providers",
+						target: "_blank",
+						rel: "noopener noreferrer",
+						className: "inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-white border border-amber-300 text-slate-900 text-xs font-semibold hover:bg-amber-100/50 transition-colors whitespace-nowrap",
+						children: ["1. Activar en Firebase", /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ExternalLink, { className: "w-3.5 h-3.5" })]
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+						type: "button",
+						onClick: handleSyncMobileAccess,
+						disabled: syncing,
+						className: "inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-blue-700 text-white text-xs font-semibold hover:bg-blue-800 disabled:opacity-60 transition-colors whitespace-nowrap cursor-pointer",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(RefreshCw, { className: `w-3.5 h-3.5 ${syncing ? "animate-spin" : ""}` }), syncing ? "Sincronizando..." : "2. Sincronizar acceso móvil"]
+					})]
 				})]
-			}),
+			}) : workers.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+				className: "bg-blue-50/70 border border-blue-200 rounded-xl px-4 py-3 flex items-center gap-3 text-sm text-slate-700",
+				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Smartphone, { className: "w-4 h-4 text-blue-700 shrink-0" }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { children: [
+					"Todos los trabajadores pueden entrar desde su propio móvil en la pestaña ",
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: "Trabajadores" }),
+					" usando solo su usuario y contraseña (sin correo electrónico)."
+				] })]
+			}) : null,
 			workers.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 				className: "bg-white border border-slate-200 rounded-xl p-10 text-center",
 				children: [
@@ -52866,7 +53039,7 @@ function WorkersView({ workers, onOpenTerminalMode }) {
 					}),
 					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
 						className: "text-sm text-slate-500 max-w-md mx-auto mb-5",
-						children: "Crea cuentas para el personal de mantenimiento, recepción o limpieza para que puedan descontar el material que utilicen."
+						children: "Crea cuentas para el personal de mantenimiento, recepción o limpieza para que puedan descontar el material que utilicen desde su móvil."
 					}),
 					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
 						type: "button",
@@ -52971,11 +53144,11 @@ function WorkersView({ workers, onOpenTerminalMode }) {
 										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
 											className: "py-3 px-4 text-xs",
 											children: w.authUid ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-												className: "text-blue-700 font-medium",
-												children: "Sincronizado"
+												className: "text-emerald-700 font-semibold",
+												children: "Activo en móvil"
 											}) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
 												className: "text-amber-700 font-medium",
-												children: "Solo Terminal"
+												children: "Pendiente de activar"
 											})
 										}),
 										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
@@ -53087,13 +53260,14 @@ function WorkersView({ workers, onOpenTerminalMode }) {
 							})] }),
 							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("label", {
 								className: "block text-xs font-medium text-slate-700 mb-1.5",
-								children: "Contraseña (mínimo 6 caracteres para acceso desde móvil)"
+								children: "Contraseña (mínimo 4 caracteres — sirve para entrar desde el móvil)"
 							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
 								type: "text",
+								minLength: FIELD_LIMITS.passwordMin,
 								maxLength: FIELD_LIMITS.passwordMax,
 								value: password,
 								onChange: (e) => setPassword(e.target.value),
-								placeholder: "Ej: hotel2026",
+								placeholder: "Ej: 1234 o hotel2026",
 								className: "w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600",
 								required: true
 							})] }),
@@ -54930,6 +55104,7 @@ var ErrorBoundary = class extends import_react.Component {
     --radius-lg: .5rem;
     --radius-xl: .75rem;
     --radius-2xl: 1rem;
+    --animate-spin: spin 1s linear infinite;
     --animate-pulse: pulse 2s cubic-bezier(.4, 0, .6, 1) infinite;
     --default-transition-duration: .15s;
     --default-transition-timing-function: cubic-bezier(.4, 0, .2, 1);
@@ -55652,6 +55827,10 @@ var ErrorBoundary = class extends import_react.Component {
     animation: var(--animate-pulse);
   }
 
+  .animate-spin {
+    animation: var(--animate-spin);
+  }
+
   .cursor-pointer {
     cursor: pointer;
   }
@@ -55950,6 +56129,16 @@ var ErrorBoundary = class extends import_react.Component {
 
   .bg-amber-50 {
     background-color: var(--color-amber-50);
+  }
+
+  .bg-amber-50\/90 {
+    background-color: #fffbebe6;
+  }
+
+  @supports (color: color-mix(in lab, red, red)) {
+    .bg-amber-50\/90 {
+      background-color: color-mix(in oklab, var(--color-amber-50) 90%, transparent);
+    }
   }
 
   .bg-amber-100 {
@@ -56575,6 +56764,16 @@ var ErrorBoundary = class extends import_react.Component {
       background-color: var(--color-amber-100);
     }
 
+    .hover\:bg-amber-100\/50:hover {
+      background-color: #fef3c680;
+    }
+
+    @supports (color: color-mix(in lab, red, red)) {
+      .hover\:bg-amber-100\/50:hover {
+        background-color: color-mix(in oklab, var(--color-amber-100) 50%, transparent);
+      }
+    }
+
     .hover\:bg-amber-800:hover {
       background-color: var(--color-amber-800);
     }
@@ -56635,6 +56834,10 @@ var ErrorBoundary = class extends import_react.Component {
 
     .hover\:text-amber-900:hover {
       color: var(--color-amber-900);
+    }
+
+    .hover\:text-emerald-900:hover {
+      color: var(--color-emerald-900);
     }
 
     .hover\:text-red-700:hover {
@@ -56819,6 +57022,10 @@ var ErrorBoundary = class extends import_react.Component {
 
     .lg\:flex-row {
       flex-direction: row;
+    }
+
+    .lg\:items-center {
+      align-items: center;
     }
 
     .lg\:pl-64 {
@@ -57095,6 +57302,12 @@ var ErrorBoundary = class extends import_react.Component {
   syntax: "*";
   inherits: false;
   initial-value: 1;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 @keyframes pulse {
