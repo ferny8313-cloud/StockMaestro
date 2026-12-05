@@ -20299,6 +20299,9 @@ async function _getAndClearPendingRedirectStatus(resolver, auth) {
 	await persistence._remove(key);
 	return hasPendingRedirect;
 }
+async function _setPendingRedirectStatus(resolver, auth) {
+	return resolverPersistence(resolver)._set(pendingRedirectKey(auth), "true");
+}
 function _overrideRedirectResult(auth, result) {
 	redirectOutcomeMap.set(auth._key(), result);
 }
@@ -20324,6 +20327,107 @@ function pendingRedirectKey(auth) {
 * See the License for the specific language governing permissions and
 * limitations under the License.
 */
+/**
+* Authenticates a Firebase client using a full-page redirect flow.
+*
+* @remarks
+* To handle the results and errors for this operation, refer to {@link getRedirectResult}.
+* Follow the {@link https://firebase.google.com/docs/auth/web/redirect-best-practices
+* | best practices} when using {@link signInWithRedirect}.
+*
+* This method does not work in a Node.js environment or with {@link Auth} instances created with a
+* {@link @firebase/app#FirebaseServerApp}.
+*
+* @example
+* ```javascript
+* // Sign in using a redirect.
+* const provider = new FacebookAuthProvider();
+* // You can add additional scopes to the provider:
+* provider.addScope('user_birthday');
+* // Start a sign in process for an unauthenticated user.
+* await signInWithRedirect(auth, provider);
+* // This will trigger a full page redirect away from your app
+*
+* // After returning from the redirect when your app initializes you can obtain the result
+* const result = await getRedirectResult(auth);
+* if (result) {
+*   // This is the signed-in user
+*   const user = result.user;
+*   // This gives you a Facebook Access Token.
+*   const credential = provider.credentialFromResult(auth, result);
+*   const token = credential.accessToken;
+* }
+* // As this API can be used for sign-in, linking and reauthentication,
+* // check the operationType to determine what triggered this redirect
+* // operation.
+* const operationType = result.operationType;
+* ```
+*
+* @param auth - The {@link Auth} instance.
+* @param provider - The provider to authenticate. The provider has to be an {@link OAuthProvider}.
+* Non-OAuth providers like {@link EmailAuthProvider} will throw an error.
+* @param resolver - An instance of {@link PopupRedirectResolver}, optional
+* if already supplied to {@link initializeAuth} or provided by {@link getAuth}.
+*
+* @public
+*/
+function signInWithRedirect(auth, provider, resolver) {
+	return _signInWithRedirect(auth, provider, resolver);
+}
+async function _signInWithRedirect(auth, provider, resolver) {
+	if (_isFirebaseServerApp(auth.app)) return Promise.reject(_serverAppCurrentUserOperationNotSupportedError(auth));
+	const authInternal = _castAuth(auth);
+	_assertInstanceOf(auth, provider, FederatedAuthProvider);
+	await authInternal._initializationPromise;
+	const resolverInternal = _withDefaultResolver(authInternal, resolver);
+	await _setPendingRedirectStatus(resolverInternal, authInternal);
+	return resolverInternal._openRedirect(authInternal, provider, "signInViaRedirect");
+}
+/**
+* Returns a {@link UserCredential} from the redirect-based sign-in flow.
+*
+* @remarks
+* If sign-in succeeded, returns the signed in user. If sign-in was unsuccessful, fails with an
+* error. If no redirect operation was called, returns `null`.
+*
+* This method does not work in a Node.js environment or with {@link Auth} instances created with a
+* {@link @firebase/app#FirebaseServerApp}.
+*
+* @example
+* ```javascript
+* // Sign in using a redirect.
+* const provider = new FacebookAuthProvider();
+* // You can add additional scopes to the provider:
+* provider.addScope('user_birthday');
+* // Start a sign in process for an unauthenticated user.
+* await signInWithRedirect(auth, provider);
+* // This will trigger a full page redirect away from your app
+*
+* // After returning from the redirect when your app initializes you can obtain the result
+* const result = await getRedirectResult(auth);
+* if (result) {
+*   // This is the signed-in user
+*   const user = result.user;
+*   // This gives you a Facebook Access Token.
+*   const credential = provider.credentialFromResult(auth, result);
+*   const token = credential.accessToken;
+* }
+* // As this API can be used for sign-in, linking and reauthentication,
+* // check the operationType to determine what triggered this redirect
+* // operation.
+* const operationType = result.operationType;
+* ```
+*
+* @param auth - The {@link Auth} instance.
+* @param resolver - An instance of {@link PopupRedirectResolver}, optional
+* if already supplied to {@link initializeAuth} or provided by {@link getAuth}.
+*
+* @public
+*/
+async function getRedirectResult(auth, resolver) {
+	await _castAuth(auth)._initializationPromise;
+	return _getRedirectResult(auth, resolver, false);
+}
 async function _getRedirectResult(auth, resolverExtern, bypassAuthState = false) {
 	if (_isFirebaseServerApp(auth.app)) return Promise.reject(_serverAppCurrentUserOperationNotSupportedError(auth));
 	const authInternal = _castAuth(auth);
@@ -48793,16 +48897,63 @@ function getCachedGmailToken() {
 function clearCachedGmailToken() {
 	cachedGmailAccessToken = null;
 }
-async function signInAdminWithGoogle() {
+function extractAuthErrorCode(err) {
+	return typeof err === "object" && err !== null && "code" in err ? String(err.code) : "";
+}
+function createAdminGoogleProvider() {
 	const provider = new GoogleAuthProvider();
 	provider.addScope(GMAIL_SEND_SCOPE);
 	provider.setCustomParameters({ prompt: "select_account" });
-	const result = await signInWithPopup(auth, provider);
-	cachedGmailAccessToken = GoogleAuthProvider.credentialFromResult(result)?.accessToken ?? null;
-	return {
-		user: result.user,
-		accessToken: cachedGmailAccessToken
-	};
+	return provider;
+}
+function translateGoogleAuthError(err) {
+	const code = extractAuthErrorCode(err);
+	const host = typeof window !== "undefined" ? window.location.hostname : "";
+	if (code === "auth/unauthorized-domain") return `auth/unauthorized-domain:${host || "este-dominio"}`;
+	if (code === "auth/popup-blocked") return "El navegador del móvil bloqueó la ventana de Google. Abre la app directamente en Chrome o Safari (no dentro de WhatsApp) o permite ventanas emergentes.";
+	if (code === "auth/popup-closed-by-user" || code === "auth/cancelled-popup-request") return "Se cerró la ventana de Google antes de completar el acceso. Inténtalo de nuevo.";
+	if (code === "auth/operation-not-allowed") return "El acceso con Google no está activado en Firebase Console (Authentication → Sign-in method).";
+	if (code === "auth/network-request-failed") return "Error de conexión con Google. Comprueba tu internet e inténtalo de nuevo.";
+	if (code === "auth/web-storage-unsupported") return "El navegador tiene bloqueadas las cookies o el almacenamiento. Ábrelo en Chrome o Safari normal (sin modo privado).";
+	return `Error de autenticación con Google (${code || (err instanceof Error ? err.message : "error desconocido")}).`;
+}
+async function signInAdminWithGoogle() {
+	const provider = createAdminGoogleProvider();
+	try {
+		const result = await signInWithPopup(auth, provider);
+		cachedGmailAccessToken = GoogleAuthProvider.credentialFromResult(result)?.accessToken ?? null;
+		return {
+			user: result.user,
+			accessToken: cachedGmailAccessToken
+		};
+	} catch (err) {
+		const code = extractAuthErrorCode(err);
+		if (typeof window !== "undefined" && window.self === window.top && (code === "auth/popup-blocked" || code === "auth/operation-not-supported-in-this-environment")) {
+			await signInWithRedirect(auth, provider);
+			throw new Error("Abriendo Google en la misma pestaña...");
+		}
+		throw new Error(translateGoogleAuthError(err));
+	}
+}
+async function signInAdminWithGoogleRedirect() {
+	const provider = createAdminGoogleProvider();
+	try {
+		await signInWithRedirect(auth, provider);
+	} catch (err) {
+		throw new Error(translateGoogleAuthError(err));
+	}
+}
+async function completeAdminGoogleRedirect() {
+	try {
+		const result = await getRedirectResult(auth);
+		if (result) {
+			const credential = GoogleAuthProvider.credentialFromResult(result);
+			if (credential?.accessToken) cachedGmailAccessToken = credential.accessToken;
+		}
+		return null;
+	} catch (err) {
+		return translateGoogleAuthError(err);
+	}
 }
 async function signOutFirebase() {
 	clearCachedGmailToken();
@@ -50857,12 +51008,14 @@ var require_react_jsx_runtime_production = /* @__PURE__ */ __commonJSMin(((expor
 var import_jsx_runtime = (/* @__PURE__ */ __commonJSMin(((exports, module) => {
 	module.exports = require_react_jsx_runtime_production();
 })))();
-function LoginScreen({ onAdminGoogleSignIn, onWorkerSignIn, authError }) {
+function LoginScreen({ onAdminGoogleSignIn, onAdminGoogleRedirectSignIn, onWorkerSignIn, authError }) {
 	const [mode, setMode] = (0, import_react.useState)(() => typeof window !== "undefined" && window.innerWidth < 768 ? "worker" : "admin");
 	const [username, setUsername] = (0, import_react.useState)("");
 	const [password, setPassword] = (0, import_react.useState)("");
 	const [loading, setLoading] = (0, import_react.useState)(false);
 	const [localError, setLocalError] = (0, import_react.useState)(null);
+	const [copiedDomain, setCopiedDomain] = (0, import_react.useState)(false);
+	const isTopLevel = typeof window !== "undefined" && window.self === window.top;
 	const handleGoogleClick = async () => {
 		setLocalError(null);
 		setLoading(true);
@@ -50871,6 +51024,16 @@ function LoginScreen({ onAdminGoogleSignIn, onWorkerSignIn, authError }) {
 		} catch (err) {
 			setLocalError(err instanceof Error ? err.message : "No se pudo completar el inicio de sesión con Google.");
 		} finally {
+			setLoading(false);
+		}
+	};
+	const handleGoogleRedirectClick = async () => {
+		setLocalError(null);
+		setLoading(true);
+		try {
+			await onAdminGoogleRedirectSignIn();
+		} catch (err) {
+			setLocalError(err instanceof Error ? err.message : "No se pudo abrir el inicio de sesión con Google.");
 			setLoading(false);
 		}
 	};
@@ -50891,6 +51054,14 @@ function LoginScreen({ onAdminGoogleSignIn, onWorkerSignIn, authError }) {
 		}
 	};
 	const displayError = localError || authError;
+	const unauthorizedHost = displayError?.startsWith("auth/unauthorized-domain:") ? displayError.slice(25) : null;
+	const handleCopyHost = async (host) => {
+		try {
+			await navigator.clipboard.writeText(host);
+			setCopiedDomain(true);
+			setTimeout(() => setCopiedDomain(false), 2e3);
+		} catch {}
+	};
 	return /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
 		className: "min-h-screen bg-slate-50 flex flex-col justify-center items-center p-6",
 		children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
@@ -50929,10 +51100,67 @@ function LoginScreen({ onAdminGoogleSignIn, onWorkerSignIn, authError }) {
 						children: "Trabajadores"
 					})]
 				}),
-				displayError && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+				unauthorizedHost ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "mb-5 p-4 rounded-xl bg-amber-50 border border-amber-300 text-xs text-amber-950 space-y-2.5",
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "flex items-start gap-2",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(CircleAlert, { className: "w-4 h-4 text-amber-700 shrink-0 mt-0.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
+								className: "font-semibold",
+								children: [
+									"Falta autorizar este dominio en Firebase (",
+									unauthorizedHost,
+									")"
+								]
+							})]
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+							className: "text-amber-900 leading-relaxed",
+							children: "Como estás entrando desde tu propia web, Google bloquea el acceso hasta que añadas esta dirección una sola vez en Firebase:"
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("ol", {
+							className: "list-decimal list-inside space-y-1 text-amber-900",
+							children: [
+								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("li", { children: [
+									"Pulsa ",
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: "Abrir Firebase" }),
+									" abajo."
+								] }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("li", { children: [
+									"Ve a ",
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: "Settings → Authorized domains → Add domain" }),
+									"."
+								] }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("li", { children: [
+									"Pega ",
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+										className: "font-mono font-semibold",
+										children: unauthorizedHost
+									}),
+									" y guarda."
+								] })
+							]
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "flex flex-wrap gap-2 pt-1",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+								type: "button",
+								onClick: () => handleCopyHost(unauthorizedHost),
+								className: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-amber-300 text-slate-900 font-semibold hover:bg-amber-100/50 cursor-pointer",
+								children: [copiedDomain ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Check, { className: "w-3.5 h-3.5 text-emerald-700" }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Copy, { className: "w-3.5 h-3.5" }), copiedDomain ? "Dominio copiado" : "Copiar dominio"]
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("a", {
+								href: "https://console.firebase.google.com/project/tough-voyage-tflln/authentication/settings",
+								target: "_blank",
+								rel: "noopener noreferrer",
+								className: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 text-white font-semibold hover:bg-slate-800",
+								children: ["Abrir Firebase", /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ExternalLink, { className: "w-3.5 h-3.5" })]
+							})]
+						})
+					]
+				}) : displayError ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 					className: "mb-5 flex items-start gap-2.5 p-3.5 rounded-lg bg-red-50 border border-red-200 text-xs text-red-800",
 					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(CircleAlert, { className: "w-4 h-4 shrink-0 mt-0.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: displayError })]
-				}),
+				}) : null,
 				mode === "admin" ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 					className: "space-y-4",
 					children: [
@@ -50980,6 +51208,13 @@ function LoginScreen({ onAdminGoogleSignIn, onWorkerSignIn, authError }) {
 									})
 								]
 							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: loading ? "Conectando..." : "Iniciar sesión con Google" })]
+						}),
+						isTopLevel && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+							type: "button",
+							onClick: handleGoogleRedirectClick,
+							disabled: loading,
+							className: "w-full text-center text-xs font-medium text-blue-700 hover:text-blue-800 hover:underline py-1 cursor-pointer",
+							children: "¿No se abre la ventana en tu móvil? Entrar en esta misma pestaña"
 						}),
 						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
 							className: "text-xs text-slate-500 pt-1",
@@ -54629,6 +54864,9 @@ function App() {
 	const [gmailError, setGmailError] = (0, import_react.useState)(null);
 	const [gmailToast, setGmailToast] = (0, import_react.useState)(null);
 	(0, import_react.useEffect)(() => {
+		completeAdminGoogleRedirect().then((errMsg) => {
+			if (errMsg) setAuthError(errMsg);
+		});
 		return onAuthStateChanged(auth, async (user) => {
 			setFirebaseUser(user);
 			setHasGmailToken(!!getCachedGmailToken());
@@ -54822,6 +55060,7 @@ function App() {
 	});
 	if (role === "unauthenticated" || !firebaseUser) return /* @__PURE__ */ (0, import_jsx_runtime.jsx)(LoginScreen, {
 		onAdminGoogleSignIn: handleAdminGoogleSignIn,
+		onAdminGoogleRedirectSignIn: signInAdminWithGoogleRedirect,
 		onWorkerSignIn: signInWorkerMultiDevice,
 		authError
 	});
@@ -55839,6 +56078,14 @@ var ErrorBoundary = class extends import_react.Component {
     resize: both;
   }
 
+  .list-inside {
+    list-style-position: inside;
+  }
+
+  .list-decimal {
+    list-style-type: decimal;
+  }
+
   .grid-cols-1 {
     grid-template-columns: repeat(1, minmax(0, 1fr));
   }
@@ -56778,10 +57025,6 @@ var ErrorBoundary = class extends import_react.Component {
       background-color: var(--color-amber-800);
     }
 
-    .hover\:bg-blue-50:hover {
-      background-color: var(--color-blue-50);
-    }
-
     .hover\:bg-blue-100:hover {
       background-color: var(--color-blue-100);
     }
@@ -56834,6 +57077,10 @@ var ErrorBoundary = class extends import_react.Component {
 
     .hover\:text-amber-900:hover {
       color: var(--color-amber-900);
+    }
+
+    .hover\:text-blue-800:hover {
+      color: var(--color-blue-800);
     }
 
     .hover\:text-emerald-900:hover {
@@ -56972,18 +57219,6 @@ var ErrorBoundary = class extends import_react.Component {
   @media (min-width: 48rem) {
     .md\:grid-cols-2 {
       grid-template-columns: repeat(2, minmax(0, 1fr));
-    }
-
-    .md\:flex-row {
-      flex-direction: row;
-    }
-
-    .md\:items-center {
-      align-items: center;
-    }
-
-    .md\:self-center {
-      align-self: center;
     }
   }
 
