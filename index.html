@@ -66154,7 +66154,7 @@ function createDOMPurify() {
 			const matches = stringMatch(dirty, LEADING_WHITESPACE);
 			leadingWhitespace = matches && matches[0];
 		}
-		if (PARSER_MEDIA_TYPE === "application/xhtml+xml" && NAMESPACE === HTML_NAMESPACE) dirty = "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><script src="/_aistudio-iframe.js?v=659ba4cc"></script></head><body>" + dirty + "</body></html>";
+		if (PARSER_MEDIA_TYPE === "application/xhtml+xml" && NAMESPACE === HTML_NAMESPACE) dirty = "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head></head><body>" + dirty + "</body></html>";
 		const dirtyPayload = trustedTypesPolicy ? _createTrustedHTML(dirty) : dirty;
 		if (NAMESPACE === HTML_NAMESPACE) try {
 			doc = new DOMParser().parseFromString(dirtyPayload, PARSER_MEDIA_TYPE);
@@ -96401,31 +96401,6 @@ var X = createLucideIcon("x", [["path", {
 	d: "m6 6 12 12",
 	key: "d8bk6v"
 }]]);
-// src/lib/downloadIndexHtml.ts
-async function downloadSingleFileIndexHtml() {
-	let htmlContent = null;
-	try {
-		const devRes = await fetch("/__download_index.html", { cache: "no-store" });
-		if (devRes.ok && devRes.headers.get("x-hotelstock-singlefile") === "1") htmlContent = await devRes.text();
-	} catch {}
-	if (!htmlContent) {
-		const pageUrl = `${window.location.origin}${window.location.pathname || "/"}`;
-		const staticRes = await fetch(pageUrl, { cache: "no-store" });
-		if (!staticRes.ok) throw new Error("No se pudo obtener el archivo index.html.");
-		const candidate = await staticRes.text();
-		if (candidate.includes("/src/main.tsx")) throw new Error("La vista previa de desarrollo aún no tiene compilado el archivo único. Recarga la página tras compilar.");
-		htmlContent = candidate;
-	}
-	const blob = new Blob([htmlContent], { type: "text/html;charset=utf-8" });
-	const blobUrl = URL.createObjectURL(blob);
-	const link = document.createElement("a");
-	link.href = blobUrl;
-	link.download = "index.html";
-	document.body.appendChild(link);
-	link.click();
-	document.body.removeChild(link);
-	setTimeout(() => URL.revokeObjectURL(blobUrl), 1500);
-}
 // node_modules/react/cjs/react-jsx-runtime.production.js
 /**
 * @license React
@@ -96471,7 +96446,6 @@ function LoginScreen({ onAdminGoogleSignIn, onAdminGoogleRedirectSignIn, onWorke
 	const [loading, setLoading] = (0, import_react.useState)(false);
 	const [localError, setLocalError] = (0, import_react.useState)(null);
 	const [copiedDomain, setCopiedDomain] = (0, import_react.useState)(false);
-	const [downloadingHtml, setDownloadingHtml] = (0, import_react.useState)(false);
 	const isTopLevel = typeof window !== "undefined" && window.self === window.top;
 	const handleGoogleClick = async () => {
 		setLocalError(null);
@@ -96492,18 +96466,6 @@ function LoginScreen({ onAdminGoogleSignIn, onAdminGoogleRedirectSignIn, onWorke
 		} catch (err) {
 			setLocalError(err instanceof Error ? err.message : "No se pudo abrir el inicio de sesión con Google.");
 			setLoading(false);
-		}
-	};
-	const handleDownloadIndexClick = async () => {
-		if (downloadingHtml) return;
-		setLocalError(null);
-		setDownloadingHtml(true);
-		try {
-			await downloadSingleFileIndexHtml();
-		} catch (err) {
-			setLocalError(err instanceof Error ? err.message : "No se pudo descargar el archivo index.html.");
-		} finally {
-			setDownloadingHtml(false);
 		}
 	};
 	const handleWorkerSubmit = async (e) => {
@@ -96697,16 +96659,6 @@ function LoginScreen({ onAdminGoogleSignIn, onAdminGoogleRedirectSignIn, onWorke
 						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
 							className: "text-xs text-slate-500 pt-1",
 							children: "También puedes abrir el Terminal de Trabajadores desde el panel de administrador para que el personal registre usos en este dispositivo."
-						}),
-						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-							className: "pt-3 border-t border-slate-100",
-							children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-								type: "button",
-								onClick: handleDownloadIndexClick,
-								disabled: downloadingHtml,
-								className: "w-full inline-flex items-center justify-center gap-2 px-3 py-2 rounded-lg border border-slate-200 bg-slate-50 text-slate-700 text-xs font-medium hover:bg-slate-100 hover:text-slate-900 disabled:opacity-60 transition-colors cursor-pointer",
-								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Download, { className: "w-3.5 h-3.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: downloadingHtml ? "Preparando descarga..." : "Descargar index.html para GitHub" })]
-							})
 						})
 					]
 				}) : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("form", {
@@ -110941,8 +110893,6 @@ function AdminDashboard({ adminName, categories, products, photosByProductId, wo
 	const [prefillOrderRequest, setPrefillOrderRequest] = (0, import_react.useState)(null);
 	const [selectedCategoryFilter, setSelectedCategoryFilter] = (0, import_react.useState)("all");
 	const [scannerOpen, setScannerOpen] = (0, import_react.useState)(false);
-	const [downloadingHtml, setDownloadingHtml] = (0, import_react.useState)(false);
-	const [downloadHtmlError, setDownloadHtmlError] = (0, import_react.useState)(null);
 	(0, import_react.useEffect)(() => {
 		if (qrOrderProduct) {
 			setPrefillOrderRequest({
@@ -110998,18 +110948,6 @@ function AdminDashboard({ adminName, categories, products, photosByProductId, wo
 		});
 		setActiveTab("orders");
 	};
-	const handleDownloadIndexHtml = async () => {
-		if (downloadingHtml) return;
-		setDownloadHtmlError(null);
-		setDownloadingHtml(true);
-		try {
-			await downloadSingleFileIndexHtml();
-		} catch (err) {
-			setDownloadHtmlError(err instanceof Error ? err.message : "No se pudo descargar index.html.");
-		} finally {
-			setDownloadingHtml(false);
-		}
-	};
 	return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 		className: "min-h-screen bg-slate-50 flex flex-col lg:flex-row",
 		children: [
@@ -111062,18 +111000,6 @@ function AdminDashboard({ adminName, categories, products, photosByProductId, wo
 								onClick: onOpenTerminalMode,
 								className: "w-full flex items-center justify-center gap-2 px-3 py-2.5 rounded-lg bg-slate-800 text-slate-100 text-xs font-semibold hover:bg-slate-700 transition-colors cursor-pointer",
 								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(MonitorSmartphone, { className: "w-4 h-4" }), "Modo Terminal Trabajador"]
-							}),
-							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-								type: "button",
-								onClick: handleDownloadIndexHtml,
-								disabled: downloadingHtml,
-								className: "w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg border border-slate-700 bg-slate-900 text-slate-200 text-xs font-medium hover:bg-slate-800 hover:text-white disabled:opacity-60 transition-colors cursor-pointer",
-								title: "Descargar el archivo único index.html para subirlo a GitHub",
-								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Download, { className: "w-3.5 h-3.5" }), downloadingHtml ? "Preparando archivo..." : "Descargar index.html"]
-							}),
-							downloadHtmlError && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-								className: "text-[11px] text-red-400 leading-snug px-1",
-								children: downloadHtmlError
 							}),
 							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 								className: "px-1 pt-1",
@@ -111156,57 +111082,40 @@ function AdminDashboard({ adminName, categories, products, photosByProductId, wo
 					}),
 					mobileMenuOpen && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 						className: "lg:hidden bg-slate-900 text-white px-4 py-3 space-y-1 border-b border-slate-800",
-						children: [
-							navItems.map((item) => {
-								const Icon = item.icon;
-								return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-									type: "button",
-									onClick: () => {
-										setActiveTab(item.id);
-										setMobileMenuOpen(false);
-									},
-									className: `w-full flex items-center justify-between px-3 py-2.5 rounded-lg text-sm font-medium ${activeTab === item.id ? "bg-blue-700 text-white" : "text-slate-300"}`,
-									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
-										className: "flex items-center gap-2.5",
-										children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Icon, { className: "w-4 h-4" }), item.label]
-									}), item.count !== void 0 && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-										className: "font-mono text-xs",
-										children: item.count
-									})]
-								}, item.id);
-							}),
-							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-								className: "pt-2 border-t border-slate-800 flex flex-wrap items-center justify-between gap-2",
-								children: [
-									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
-										type: "button",
-										onClick: () => {
-											setMobileMenuOpen(false);
-											onOpenTerminalMode();
-										},
-										className: "px-3 py-2 rounded-lg bg-slate-800 text-xs font-semibold",
-										children: "Terminal Trabajador"
-									}),
-									/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-										type: "button",
-										onClick: handleDownloadIndexHtml,
-										disabled: downloadingHtml,
-										className: "inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-700 text-xs font-medium text-slate-200 disabled:opacity-60",
-										children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Download, { className: "w-3.5 h-3.5" }), downloadingHtml ? "Descargando..." : "Descargar index.html"]
-									}),
-									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
-										type: "button",
-										onClick: onSignOut,
-										className: "px-3 py-2 rounded-lg text-xs text-slate-300",
-										children: "Cerrar sesión"
-									})
-								]
-							}),
-							downloadHtmlError && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-								className: "text-xs text-red-400 pt-1 px-1",
-								children: downloadHtmlError
-							})
-						]
+						children: [navItems.map((item) => {
+							const Icon = item.icon;
+							return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+								type: "button",
+								onClick: () => {
+									setActiveTab(item.id);
+									setMobileMenuOpen(false);
+								},
+								className: `w-full flex items-center justify-between px-3 py-2.5 rounded-lg text-sm font-medium ${activeTab === item.id ? "bg-blue-700 text-white" : "text-slate-300"}`,
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+									className: "flex items-center gap-2.5",
+									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Icon, { className: "w-4 h-4" }), item.label]
+								}), item.count !== void 0 && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+									className: "font-mono text-xs",
+									children: item.count
+								})]
+							}, item.id);
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "pt-2 border-t border-slate-800 flex items-center justify-between gap-2",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+								type: "button",
+								onClick: () => {
+									setMobileMenuOpen(false);
+									onOpenTerminalMode();
+								},
+								className: "px-3 py-2 rounded-lg bg-slate-800 text-xs font-semibold",
+								children: "Terminal Trabajador"
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+								type: "button",
+								onClick: onSignOut,
+								className: "px-3 py-2 rounded-lg text-xs text-slate-300",
+								children: "Cerrar sesión"
+							})]
+						})]
 					}),
 					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
 						className: "px-4 sm:px-8 pt-6",
@@ -113100,7 +113009,6 @@ var ErrorBoundary = class extends import_react.Component {
     --color-red-50: oklch(97.1% .013 17.38);
     --color-red-200: oklch(88.5% .062 18.334);
     --color-red-300: oklch(80.8% .114 19.571);
-    --color-red-400: oklch(70.4% .191 22.216);
     --color-red-600: oklch(57.7% .245 27.325);
     --color-red-700: oklch(50.5% .213 27.518);
     --color-red-800: oklch(44.4% .177 26.899);
@@ -114371,10 +114279,6 @@ var ErrorBoundary = class extends import_react.Component {
     border-color: var(--color-rose-200);
   }
 
-  .border-slate-100 {
-    border-color: var(--color-slate-100);
-  }
-
   .border-slate-200 {
     border-color: var(--color-slate-200);
   }
@@ -114391,10 +114295,6 @@ var ErrorBoundary = class extends import_react.Component {
     .border-slate-300\/70 {
       border-color: color-mix(in oklab, var(--color-slate-300) 70%, transparent);
     }
-  }
-
-  .border-slate-700 {
-    border-color: var(--color-slate-700);
   }
 
   .border-slate-800 {
@@ -115005,10 +114905,6 @@ var ErrorBoundary = class extends import_react.Component {
 
   .text-indigo-950 {
     color: var(--color-indigo-950);
-  }
-
-  .text-red-400 {
-    color: var(--color-red-400);
   }
 
   .text-red-600 {
